@@ -1,7 +1,6 @@
 const express = require('express');
 const { Octokit } = require('@octokit/rest');
 const cors = require('cors');
-const crypto = require('crypto');
 
 const app = express();
 app.use(express.json({ limit: '10mb' }));
@@ -9,7 +8,6 @@ app.use(cors());
 
 const GITHUB_TOKEN = process.env.GITHUB_TOKEN;
 const GITHUB_OWNER = process.env.GITHUB_OWNER || "hgt-vortex-cloud";
-const GITHUB_REPO = process.env.GITHUB_REPO || "vortex-backend";
 
 if (!GITHUB_TOKEN) {
     console.error("WARNING: GITHUB_TOKEN environment variable is not set!");
@@ -18,80 +16,113 @@ if (!GITHUB_TOKEN) {
 const octokit = new Octokit({ auth: GITHUB_TOKEN });
 
 app.get('/', (req, res) => {
-    res.json({ success: true, message: "Vortex Backend is running smart and active!" });
+    res.json({ success: true, message: "Vortex Cloud Engine is active, automated, and ready!" });
 });
 
 app.post('/api/publish', async (req, res) => {
     try {
-        const { fileName, htmlContent } = req.body;
+        const { appName, htmlContent } = req.body;
         
-        if (!fileName || !htmlContent) {
-            return res.status(400).json({ success: false, message: "Missing fileName or htmlContent in request body." });
+        if (!appName || !htmlContent) {
+            return res.status(400).json({ success: false, message: "Missing appName or htmlContent in request body." });
         }
 
-        const path = `apps/${fileName}`;
-        let existingSha = null;
-        let existingContentBase64 = null;
+        const repoName = appName.toLowerCase().replace(/[^a-z0-9-_]/g, '-');
+        const path = 'index.html';
 
-        // Step 1: Check if the file already exists on GitHub
+        let repoExists = true;
+
+        // Step 1: Check if repository exists
+        try {
+            await octokit.repos.get({ owner: GITHUB_OWNER, repo: repoName });
+        } catch (err) {
+            repoExists = false;
+        }
+
+        // Step 2: Create repository if it doesn't exist
+        if (!repoExists) {
+            try {
+                await octokit.repos.createInOrg({
+                    org: GITHUB_OWNER,
+                    name: repoName,
+                    private: false,
+                    auto_init: true,
+                    description: `Automatically created and deployed via Vortex Studio IDE`
+                });
+            } catch (orgErr) {
+                // If organization creation fails, try creating for authenticated user
+                await octokit.repos.createForAuthenticatedUser({
+                    name: repoName,
+                    private: false,
+                    auto_init: true,
+                    description: `Automatically created and deployed via Vortex Studio IDE`
+                });
+            }
+            // Allow GitHub a moment to initialize the repository branch
+            await new Promise(resolve => setTimeout(resolve, 4000));
+        }
+
+        // Step 3: Check if index.html exists to retrieve its SHA for updating
+        let fileSha = null;
         try {
             const existingFile = await octokit.repos.getContent({
                 owner: GITHUB_OWNER,
-                repo: GITHUB_REPO,
-                path: path,
+                repo: repoName,
+                path: path
             });
-            existingSha = existingFile.data.sha;
-            existingContentBase64 = existingFile.data.content; // Usually base64 encoded with newlines
-        } catch (error) {
-            // File does not exist yet; this is a brand new file creation
+            fileSha = existingFile.data.sha;
+        } catch (e) {
+            // File does not exist yet, safe to proceed with creation
         }
 
-        const newContentBase64 = Buffer.from(htmlContent).toString('base64');
+        // Step 4: Commit and push code changes
+        const contentBase64 = Buffer.from(htmlContent).toString('base64');
+        await octokit.repos.createOrUpdateFileContents({
+            owner: GITHUB_OWNER,
+            repo: repoName,
+            path: path,
+            message: fileSha ? `Update app code via Vortex Studio IDE` : `Initial deployment via Vortex Studio IDE`,
+            content: contentBase64,
+            sha: fileSha
+        });
 
-        // Step 2: Smart comparison (check if content is identical)
-        if (existingContentBase64) {
-            // Clean up newlines returned by GitHub API for accurate comparison
-            const cleanExisting = existingContentBase64.replace(/\s/g, '');
-            const cleanNew = newContentBase64.replace(/\s/g, '');
-
-            if (cleanExisting === cleanNew) {
-                return res.json({
-                    success: true,
-                    upToDate: true,
-                    committed: false,
-                    message: "Everything is up to date. No changes detected.",
-                    url: `https://${GITHUB_OWNER}.github.io/${GITHUB_REPO}/${path}`
+        // Step 5: Enable GitHub Pages (Strict error checking included)
+        try {
+            await octokit.request('POST /repos/{owner}/{repo}/pages', {
+                owner: GITHUB_OWNER,
+                repo: repoName,
+                source: {
+                    branch: 'main',
+                    path: '/'
+                }
+            });
+        } catch (pagesErr) {
+            // If pages is already configured, GitHub returns a 422 error. We check for that specifically.
+            if (pagesErr.status !== 422) {
+                return res.status(500).json({ 
+                    success: false, 
+                    message: `Repository created and code pushed, but failed to enable GitHub Pages: ${pagesErr.message}` 
                 });
             }
         }
 
-        // Step 3: Commit/Push update or creation if content changed or is new
-        await octokit.repos.createOrUpdateFileContents({
-            owner: GITHUB_OWNER,
-            repo: GITHUB_REPO,
-            path: path,
-            message: existingSha ? `Update app: ${fileName}` : `Publish new app: ${fileName}`,
-            content: newContentBase64,
-            sha: existingSha,
-        });
-
-        const liveUrl = `https://${GITHUB_OWNER}.github.io/${GITHUB_REPO}/${path}`;
+        const liveUrl = `https://${GITHUB_OWNER}.github.io/${repoName}/`;
 
         return res.json({
             success: true,
-            upToDate: false,
-            committed: true,
-            message: "Changes committed successfully and pushed to the cloud!",
+            message: repoExists 
+                ? "Existing project updated and pushed to the cloud successfully!" 
+                : "New repository created, code deployed, and GitHub Pages enabled successfully!",
             url: liveUrl
         });
 
     } catch (error) {
-        console.error("Publishing error:", error);
-        res.status(500).json({ success: false, message: error.message });
+        console.error("Publishing automation error:", error);
+        return res.status(500).json({ success: false, message: error.message });
     }
 });
 
 const PORT = process.env.PORT || 3000;
 app.listen(PORT, () => {
-    console.log(`Vortex backend server running smartly on port ${PORT}`);
+    console.log(`Vortex backend automated server running on port ${PORT}`);
 });
